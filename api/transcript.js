@@ -52,15 +52,17 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") return res.status(200).end();
 
   const parsedUrl = new URL(req.url || "/", "https://localhost");
-  const videoId = String(req.query?.v || parsedUrl.searchParams.get("v") || "").trim();
-  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-    return res.status(400).json({ error: "Video ID không hợp lệ." });
+  const rawV = String(req.query?.v || parsedUrl.searchParams.get("v") || "0D-vG9oiOvg").trim();
+  const match = rawV.match(/[a-zA-Z0-9_-]{11}/);
+  const videoId = match ? match[0] : "";
+  if (!videoId) {
+    return res.status(400).json({ error: "Video ID không hợp lệ: " + rawV });
   }
 
   const apiKey = process.env.SUPADATA_API_KEY;
   if (!apiKey) {
     return res.status(500).json({
-      error: "Chưa cấu hình SUPADATA_API_KEY trong Vercel Environment Variables.",
+      error: "Chưa cấu hình SUPADATA_API_KEY trên Vercel (cần thêm biến ở Settings -> Environment Variables rồi Redeploy).",
     });
   }
 
@@ -73,7 +75,7 @@ export default async function handler(req, res) {
     if (!supaRes.ok) {
       const errText = await supaRes.text().catch(() => "");
       return res.status(supaRes.status).json({
-        error: `Supadata báo lỗi (${supaRes.status}): ${errText.slice(0, 120)}`,
+        error: `Supadata báo lỗi (${supaRes.status}): ${errText.slice(0, 150)}`,
       });
     }
 
