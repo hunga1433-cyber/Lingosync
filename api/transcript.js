@@ -24,24 +24,66 @@ function mergeIntoSentences(raw) {
   return merged;
 }
 
-async function translateBatchToVi(lines) {
-  const results = new Array(lines.length).fill("");
-  const CHUNK_SIZE = 25;
-  const SEP = "\n@@\n";
+async function translateChunk(slice) {
+  const SEP = "\n[###]\n";
+  const text = slice.join(SEP);
 
-  for (let i = 0; i < lines.length; i += CHUNK_SIZE) {
-    const slice = lines.slice(i, i + CHUNK_SIZE);
-    try {
-      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=vi&dt=t&q=${encodeURIComponent(slice.join(SEP))}`;
-      const res = await fetch(url, { headers: { "User-Agent": UA } });
-      if (!res.ok) continue;
-      const data = await res.json();
-      const translatedFull = (data?.[0] || []).map((seg) => seg?.[0] || "").join("");
-      const parts = translatedFull.split(/\s*@@\s*/);
-      for (let j = 0; j < slice.length; j++) {
-        results[i + j] = (parts[j] || "").trim();
+  try {
+    const res = await fetch(
+      "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=vi&dt=t",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "User-Agent": UA,
+        },
+        body: new URLSearchParams({ q: text }).toString(),
       }
-    } catch (_) {}
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const full = (data?.[0] || []).map((seg) => seg?.[0] || "").join("");
+      const parts = full.split(/\s*\[\s*#{2,3}\s*\]\s*/);
+      if (parts.length >= Math.floor(slice.length * 0.5)) {
+        return slice.map((_, idx) => (parts[idx] || "").trim());
+      }
+    }
+  } catch (_) {}
+
+  try {
+    const res = await fetch(
+      `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=vi`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "User-Agent": UA,
+        },
+        body: new URLSearchParams({ q: text }).toString(),
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const full = Array.isArray(data?.[0]) ? data[0].map((s) => s?.[0] || s).join("") : String(data?.[0] || "");
+      const parts = full.split(/\s*\[\s*#{2,3}\s*\]\s*/);
+      return slice.map((_, idx) => (parts[idx] || "").trim());
+    }
+  } catch (_) {}
+
+  return slice.map(() => "");
+}
+
+async function translateBatchToVi(lines) {
+  const CHUNK_SIZE = 20;
+  const chunks = [];
+  for (let i = 0; i < lines.length; i += CHUNK_SIZE) {
+    chunks.push(lines.slice(i, i + CHUNK_SIZE));
+  }
+  const results = [];
+  for (let i = 0; i < chunks.length; i += 5) {
+    const batch = chunks.slice(i, i + 5);
+    const translated = await Promise.all(batch.map((c) => translateChunk(c)));
+    for (const arr of translated) results.push(...arr);
   }
   return results;
 }
@@ -62,7 +104,7 @@ export default async function handler(req, res) {
   const apiKey = process.env.SUPADATA_API_KEY;
   if (!apiKey) {
     return res.status(500).json({
-      error: "Chưa cấu hình SUPADATA_API_KEY trên Vercel (cần thêm biến ở Settings -> Environment Variables rồi Redeploy).",
+      error: "Chưa cấu hình SUPADATA_API_KEY trên Vercel.",
     });
   }
 
