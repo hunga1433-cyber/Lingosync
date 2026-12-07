@@ -1,101 +1,6 @@
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-function decodeEntities(str) {
-  return String(str || "")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function fetchInnertube(videoId, client, userAgent) {
-  try {
-    const res = await fetch(
-      "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": userAgent,
-          "Accept-Language": "en-US,en;q=0.9",
-        },
-        body: JSON.stringify({ context: { client }, videoId }),
-      }
-    );
-    if (!res.ok) return null;
-    const json = await res.json();
-    const tracks =
-      json?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-    if (Array.isArray(tracks) && tracks.length) {
-      return {
-        title: json?.videoDetails?.title || `YouTube: ${videoId}`,
-        tracks,
-      };
-    }
-    return { reason: json?.playabilityStatus?.reason || json?.playabilityStatus?.status || "" };
-  } catch (_) {
-    return null;
-  }
-}
-
-async function getPlayerData(videoId) {
-  const clients = [
-    [
-      { hl: "en", gl: "US", clientName: "IOS", clientVersion: "19.29.1", deviceMake: "Apple", deviceModel: "iPhone16,2" },
-      "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
-    ],
-    [
-      { hl: "en", gl: "US", clientName: "WEB_EMBEDDED_PLAYER", clientVersion: "1.20240723.01.00" },
-      UA,
-    ],
-    [
-      { hl: "en", gl: "US", clientName: "ANDROID", clientVersion: "19.09.37", androidSdkVersion: 30 },
-      "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
-    ],
-  ];
-
-  let lastReason = "";
-  for (const [client, ua] of clients) {
-    const data = await fetchInnertube(videoId, client, ua);
-    if (data?.tracks?.length) return data;
-    if (data?.reason) lastReason = data.reason;
-  }
-
-  try {
-    const pageRes = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
-      headers: { "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
-    });
-    const html = await pageRes.text();
-    const match = html.match(
-      /ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;\s*(?:var\s+meta|<\/script>)/s
-    );
-    if (match) {
-      const player = JSON.parse(match[1]);
-      const tracks =
-        player?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-      if (tracks.length) {
-        return { title: player?.videoDetails?.title || `YouTube: ${videoId}`, tracks };
-      }
-    }
-  } catch (_) {}
-
-  return { title: `YouTube: ${videoId}`, tracks: [], reason: lastReason };
-}
-
-function pickTrack(tracks, langPrefix) {
-  const manual = tracks.find(
-    (t) => t.languageCode?.startsWith(langPrefix) && t.kind !== "asr"
-  );
-  if (manual) return manual;
-  return tracks.find((t) => t.languageCode?.startsWith(langPrefix)) || null;
-}
-
 function mergeIntoSentences(raw) {
   const merged = [];
   let buf = null;
@@ -117,37 +22,6 @@ function mergeIntoSentences(raw) {
   }
   if (buf) merged.push(buf);
   return merged;
-}
-
-async function fetchTrackCues(baseUrl) {
-  const url = baseUrl.includes("fmt=") ? baseUrl : `${baseUrl}&fmt=json3`;
-  const res = await fetch(url, { headers: { "User-Agent": UA } });
-  const text = await res.text();
-
-  if (text.trim().startsWith("{")) {
-    const data = JSON.parse(text);
-    const raw = [];
-    for (const ev of data.events || []) {
-      if (!ev.segs || typeof ev.tStartMs !== "number") continue;
-      const line = decodeEntities(ev.segs.map((s) => s.utf8 || "").join(""));
-      if (!line) continue;
-      const start = ev.tStartMs / 1000;
-      const dur = (ev.dDurationMs || 3000) / 1000;
-      raw.push({ start, end: start + dur, text: line });
-    }
-    return mergeIntoSentences(raw);
-  }
-
-  const raw = [];
-  const regex = /<text\s+start="([\d.]+)"(?:\s+dur="([\d.]+)")?[^>]*>([\s\S]*?)<\/text>/g;
-  let m;
-  while ((m = regex.exec(text)) !== null) {
-    const start = parseFloat(m[1]);
-    const dur = parseFloat(m[2] || "3");
-    const line = decodeEntities(m[3]);
-    if (line) raw.push({ start, end: start + dur, text: line });
-  }
-  return mergeIntoSentences(raw);
 }
 
 async function translateBatchToVi(lines) {
@@ -183,25 +57,43 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: "Video ID không hợp lệ." });
   }
 
+  const apiKey = process.env.SUPADATA_API_KEY;
+  if (!apiKey) {
+    return res.status(500).json({
+      error: "Chưa cấu hình SUPADATA_API_KEY trong Vercel Environment Variables.",
+    });
+  }
+
   try {
-    const { title, tracks, reason } = await getPlayerData(videoId);
-    if (!tracks.length) {
-      return res.status(404).json({
-        error: reason
-          ? `YouTube chặn IP máy chủ Vercel (${reason}).`
-          : "Video này không có phụ đề (CC) trên YouTube.",
+    const supaUrl = `https://api.supadata.ai/v1/transcript?url=${encodeURIComponent(`https://youtu.be/${videoId}`)}&lang=en&mode=native`;
+    const supaRes = await fetch(supaUrl, {
+      headers: { "x-api-key": apiKey },
+    });
+
+    if (!supaRes.ok) {
+      const errText = await supaRes.text().catch(() => "");
+      return res.status(supaRes.status).json({
+        error: `Supadata báo lỗi (${supaRes.status}): ${errText.slice(0, 120)}`,
       });
     }
 
-    const enTrack = pickTrack(tracks, "en") || tracks[0];
-    const enCues = await fetchTrackCues(enTrack.baseUrl);
-    if (!enCues.length) {
-      return res.status(404).json({ error: "Không đọc được nội dung phụ đề." });
+    const supaData = await supaRes.json();
+    const content = Array.isArray(supaData.content) ? supaData.content : [];
+    if (!content.length) {
+      return res.status(404).json({ error: "Video này không có phụ đề (CC) trên YouTube." });
     }
 
-    const capped = enCues.slice(0, 350);
-    const viLines = await translateBatchToVi(capped.map((c) => c.en));
-    const cues = capped.map((c, idx) => ({
+    const raw = content
+      .map((seg) => ({
+        start: (Number(seg.offset) || 0) / 1000,
+        end: ((Number(seg.offset) || 0) + (Number(seg.duration) || 3000)) / 1000,
+        text: String(seg.text || "").replace(/\s+/g, " ").trim(),
+      }))
+      .filter((s) => s.text);
+
+    const merged = mergeIntoSentences(raw).slice(0, 350);
+    const viLines = await translateBatchToVi(merged.map((c) => c.en));
+    const cues = merged.map((c, idx) => ({
       start: Number(c.start.toFixed(2)),
       end: Number(c.end.toFixed(2)),
       en: c.en,
@@ -209,7 +101,7 @@ export default async function handler(req, res) {
     }));
 
     res.setHeader("Cache-Control", "s-maxage=3600, stale-while-revalidate=86400");
-    return res.status(200).json({ title, videoId, cues });
+    return res.status(200).json({ title: `YouTube: ${videoId}`, videoId, cues });
   } catch (err) {
     return res.status(500).json({ error: "Lỗi máy chủ: " + String(err?.message || err) });
   }
