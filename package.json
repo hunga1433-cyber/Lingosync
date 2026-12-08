@@ -1,0 +1,6 @@
+{
+  "name": "lingosync-fullstack",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "LingoSync — Ứng dụng luyện nghe YouTube song ngữ tự động lấy phụ đề và dịch tiếng Việt"
+}
