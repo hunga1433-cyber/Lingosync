@@ -488,6 +488,20 @@
         <section id="playerContainer" class="shrink-0 relative w-full aspect-[16/10] bg-white overflow-hidden select-none">
       <!-- Real HTML5 Video Element (shown when user imports local video/audio or direct MP4 URL) -->
       <video id="localVideo" class="hidden w-full h-full object-contain bg-black" playsinline preload="metadata"></video>
+      <!-- Native HTML5 Audio Element (keeps playing in background on Android/iOS lock screen & laptop tabs) -->
+      <audio id="localAudio" preload="metadata" playsinline></audio>
+      <div id="audioStage" class="hidden w-full h-full bg-gradient-to-br from-[#0f172a] via-[#131b2e] to-[#0b101b] flex flex-col items-center justify-center p-5 text-center relative overflow-hidden">
+        <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-500/25 to-purple-500/25 border border-blue-400/30 flex items-center justify-center shadow-[0_0_30px_rgba(59,130,246,0.25)] mb-3">
+          <svg class="w-8 h-8 text-blue-400" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2z" />
+          </svg>
+        </div>
+        <div id="audioStageTitle" class="text-sm sm:text-base font-bold text-white max-w-[85%] line-clamp-2 leading-snug">MP3 Audio</div>
+        <div class="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[11px] font-medium text-emerald-300">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span>Hỗ trợ phát nền khi tắt màn hình / chuyển tab</span>
+        </div>
+      </div>
 
       <!-- YouTube Player Container (shown when user pastes a YouTube link) -->
       <div id="youtubeWrapper" class="hidden w-full h-full bg-black">
@@ -1301,6 +1315,9 @@
       btnClearMode: document.getElementById("btnClearMode"),
       slideStage: document.getElementById("slideStage"),
       localVideo: document.getElementById("localVideo"),
+      localAudio: document.getElementById("localAudio"),
+      audioStage: document.getElementById("audioStage"),
+      audioStageTitle: document.getElementById("audioStageTitle"),
       youtubeWrapper: document.getElementById("youtubeWrapper"),
       ytFallbackBar: document.getElementById("ytFallbackBar"),
       overlaySubEn: document.getElementById("overlaySubEn"),
@@ -1364,8 +1381,9 @@
         const d = ytPlayer.getDuration();
         if (d && !isNaN(d) && d > 0) return d;
       }
-      if (state.mediaType === "html5" && el.localVideo.duration && !isNaN(el.localVideo.duration)) {
-        return el.localVideo.duration;
+      const mediaEl = getActiveHtml5El();
+      if (state.mediaType === "html5" && mediaEl && mediaEl.duration && !isNaN(mediaEl.duration)) {
+        return mediaEl.duration;
       }
       const cues = getLesson().cues;
       return cues.length ? cues[cues.length - 1].end : 60;
@@ -1428,6 +1446,62 @@
       } catch (e) {}
     }
 
+    // ==================== BACKGROUND MP3 AUDIO & MEDIA SESSION API ====================
+    function getActiveHtml5El() {
+      return state.isAudioMode ? el.localAudio : el.localVideo;
+    }
+
+    function isAudioFileOrUrl(nameOrUrl, mime = "") {
+      if (mime && String(mime).toLowerCase().startsWith("audio/")) return true;
+      return /\.(mp3|m4a|wav|ogg|aac|flac|opus)(\?|#|$)/i.test(String(nameOrUrl || ""));
+    }
+
+    function updateMediaSessionMetadata() {
+      if (!("mediaSession" in navigator)) return;
+      try {
+        const lesson = getLesson();
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: lesson.title || "Practisefly Audio",
+          artist: "Practisefly • Luyện nghe song ngữ",
+          album: state.isAudioMode ? "MP3 Phát nền" : "Practisefly",
+          artwork: [
+            { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
+            { src: "/icon-512.png", sizes: "512x512", type: "image/png" },
+          ],
+        });
+      } catch (_) {}
+    }
+
+    function syncMediaSessionState() {
+      if (!("mediaSession" in navigator)) return;
+      try {
+        navigator.mediaSession.playbackState = state.isPlaying ? "playing" : "paused";
+        const mediaEl = getActiveHtml5El();
+        if (state.mediaType === "html5" && mediaEl && mediaEl.duration && isFinite(mediaEl.duration) && navigator.mediaSession.setPositionState) {
+          navigator.mediaSession.setPositionState({
+            duration: mediaEl.duration,
+            playbackRate: state.playbackRate || 1,
+            position: Math.min(mediaEl.duration, Math.max(0, mediaEl.currentTime || 0)),
+          });
+        }
+      } catch (_) {}
+    }
+
+    function initMediaSessionHandlers() {
+      if (!("mediaSession" in navigator)) return;
+      const safeSet = (action, fn) => {
+        try { navigator.mediaSession.setActionHandler(action, fn); } catch (_) {}
+      };
+      safeSet("play", () => startPlayback());
+      safeSet("pause", () => pausePlayback());
+      safeSet("seekbackward", (d) => seekTo(Math.max(0, state.currentTime - (d?.seekOffset || 5))));
+      safeSet("seekforward", (d) => seekTo(state.currentTime + (d?.seekOffset || 5)));
+      safeSet("previoustrack", () => jumpCue(-1));
+      safeSet("nexttrack", () => jumpCue(1));
+      safeSet("seekto", (d) => { if (typeof d?.seekTime === "number") seekTo(d.seekTime); });
+    }
+    initMediaSessionHandlers();
+
     // ==================== RENDER FUNCTIONS ====================
     function renderSlide() {
       const lesson = getLesson();
@@ -1435,6 +1509,7 @@
       if (state.mediaType === "youtube" || state.mediaType === "social") {
         el.slideStage.classList.add("hidden");
         el.localVideo.classList.add("hidden");
+        el.audioStage.classList.add("hidden");
         el.youtubeWrapper.classList.remove("hidden");
         el.videoOverlay.classList.add("hidden");
         el.ytFallbackBar.classList.toggle("hidden", state.mediaType === "social");
@@ -1450,10 +1525,19 @@
 
       if (state.mediaType === "html5") {
         el.slideStage.classList.add("hidden");
-        el.localVideo.classList.remove("hidden");
+        if (state.isAudioMode) {
+          el.localVideo.classList.add("hidden");
+          el.audioStage.classList.remove("hidden");
+          if (el.audioStageTitle) el.audioStageTitle.textContent = lesson.title || "MP3 Audio";
+        } else {
+          el.audioStage.classList.add("hidden");
+          el.localVideo.classList.remove("hidden");
+        }
+        updateMediaSessionMetadata();
         return;
       }
       el.localVideo.classList.add("hidden");
+      el.audioStage.classList.add("hidden");
       el.slideStage.classList.remove("hidden");
 
       el.slidePartBadge.textContent = lesson.part;
@@ -1941,9 +2025,11 @@
           startYtSyncLoop();
         }
       } else if (state.mediaType === "html5") {
-        el.localVideo.playbackRate = state.playbackRate;
-        el.localVideo.currentTime = state.currentTime;
-        el.localVideo.play().catch(() => {
+        const mediaEl = getActiveHtml5El();
+        mediaEl.playbackRate = state.playbackRate;
+        mediaEl.currentTime = state.currentTime;
+        updateMediaSessionMetadata();
+        mediaEl.play().then(() => syncMediaSessionState()).catch(() => {
           showToast("Không thể phát tự động. Hãy bấm phát lại hoặc kiểm tra link video.");
         });
       } else {
@@ -1973,6 +2059,8 @@
         ytPlayer.pauseVideo();
       } else if (state.mediaType === "html5") {
         el.localVideo.pause();
+        el.localAudio.pause();
+        syncMediaSessionState();
       }
       updateProgressUI();
     }
@@ -2052,7 +2140,8 @@
       if (state.mediaType === "youtube" && ytPlayer && ytReady) {
         ytPlayer.seekTo(state.currentTime, true);
       } else if (state.mediaType === "html5") {
-        el.localVideo.currentTime = state.currentTime;
+        getActiveHtml5El().currentTime = state.currentTime;
+        syncMediaSessionState();
       } else if (state.isPlaying) {
         const cue = getLesson().cues[newIdx];
         if (cue) {
@@ -2319,6 +2408,8 @@
         ytPlayer.setPlaybackRate(state.playbackRate);
       } else if (state.mediaType === "html5") {
         el.localVideo.playbackRate = state.playbackRate;
+        el.localAudio.playbackRate = state.playbackRate;
+        syncMediaSessionState();
       }
       updateProgressUI();
       showToast(`Tốc độ phát: ${state.playbackRate}×`);
@@ -2503,6 +2594,8 @@
         ytPlayer.setPlaybackRate(state.playbackRate);
       } else if (state.mediaType === "html5") {
         el.localVideo.playbackRate = state.playbackRate;
+        el.localAudio.playbackRate = state.playbackRate;
+        syncMediaSessionState();
       }
       updateProgressUI();
     }
@@ -2682,7 +2775,29 @@
       localSttJobId++;
       const myJob = localSttJobId;
       const url = URL.createObjectURL(file);
-      el.localVideo.src = url;
+      const isAudio = isAudioFileOrUrl(file.name, file.type);
+      state.isAudioMode = isAudio;
+      if (isAudio) {
+        el.localVideo.pause();
+        el.localVideo.removeAttribute("src");
+        el.localAudio.src = url;
+        el.localAudio.playbackRate = state.playbackRate;
+        el.localAudio.load();
+      } else {
+        el.localAudio.pause();
+        el.localAudio.removeAttribute("src");
+        const isAudioUrl = isAudioFileOrUrl(url);
+      state.isAudioMode = isAudioUrl;
+      if (isAudioUrl) {
+        el.localVideo.pause();
+        el.localAudio.src = url;
+        el.localAudio.load();
+      } else {
+        el.localAudio.pause();
+        el.localVideo.src = url;
+      }
+        el.localVideo.playbackRate = state.playbackRate;
+      }
       state.isCustomMedia = true;
       state.mediaType = "html5";
       state.youtubeVideoId = "";
@@ -2855,8 +2970,12 @@
         const candidate = queue[idx++];
         el.localVideo.removeAttribute("crossorigin");
         el.localVideo.referrerPolicy = "no-referrer";
+        state.isAudioMode = false;
+        el.localAudio.pause();
         el.localVideo.src = candidate;
         el.localVideo.playbackRate = state.playbackRate;
+        el.localAudio.playbackRate = state.playbackRate;
+        syncMediaSessionState();
         el.localVideo.load();
       };
 
@@ -3503,6 +3622,39 @@
       updateScrubberOnly();
     });
     el.localVideo.addEventListener("ended", () => pausePlayback());
+
+    // Native HTML5 Audio sync (keeps syncing & looping cleanly in background on phone & laptop)
+    el.localAudio.addEventListener("error", () => {
+      if (state.mediaType === "html5" && state.isAudioMode) {
+        pausePlayback();
+        showToast("Không thể phát tệp âm thanh này.");
+      }
+    });
+    el.localAudio.addEventListener("timeupdate", () => {
+      if (state.mediaType !== "html5" || !state.isAudioMode) return;
+      state.currentTime = el.localAudio.currentTime;
+      const cues = getLesson().cues;
+      const curCue = cues[state.activeCueIndex];
+      if (state.loopCue && curCue && state.currentTime >= curCue.end) {
+        el.localAudio.currentTime = curCue.start;
+        return;
+      }
+      const newIdx = findCueIndexAt(state.currentTime);
+      if (newIdx !== state.activeCueIndex) {
+        const prevIdx = state.activeCueIndex;
+        state.activeCueIndex = newIdx;
+        syncActiveCueUI(prevIdx, newIdx);
+        if (state.autoScroll && !state.userScrolledAway) scrollToActiveCue(true);
+      }
+      updateScrubberOnly();
+    });
+    el.localAudio.addEventListener("play", () => {
+      if (state.isAudioMode) { state.isPlaying = true; syncMediaSessionState(); }
+    });
+    el.localAudio.addEventListener("pause", () => {
+      if (state.isAudioMode) { state.isPlaying = false; syncMediaSessionState(); }
+    });
+    el.localAudio.addEventListener("ended", () => pausePlayback());
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
