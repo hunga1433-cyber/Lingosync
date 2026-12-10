@@ -285,18 +285,41 @@ function extractBalancedJsonObject(html, marker) {
 }
 
 async function fetchFromScrapeDo(videoId, token) {
-  const watchUrl = `https://www.youtube.com/watch?v=${videoId}&hl=en`;
-  const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&url=${encodeURIComponent(watchUrl)}`;
-  const pageRes = await fetch(apiUrl, {
-    headers: { "Accept-Language": "en-US,en;q=0.9" },
+  const sessionId = Math.floor(Math.random() * 900000) + 10000;
+  const androidUa = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)";
+  const playerTarget = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+  const playerProxyUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&sessionId=${sessionId}&extraHeaders=true&url=${encodeURIComponent(playerTarget)}`;
+
+  const playerRes = await fetch(playerProxyUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "sd-content-type": "application/json",
+      "sd-user-agent": androidUa,
+    },
+    body: JSON.stringify({
+      videoId,
+      context: {
+        client: {
+          clientName: "ANDROID",
+          clientVersion: "20.10.38",
+          androidSdkVersion: 34,
+          hl: "en",
+          gl: "US",
+        },
+      },
+    }),
   });
-  if (!pageRes.ok) {
-    throw new Error(`Scrape.do HTTP ${pageRes.status}`);
+  if (!playerRes.ok) {
+    throw new Error(`Scrape.do player HTTP ${playerRes.status}`);
   }
-  const html = await pageRes.text();
-  const player =
-    extractBalancedJsonObject(html, "ytInitialPlayerResponse =") ||
-    extractBalancedJsonObject(html, 'window["ytInitialPlayerResponse"] =');
+  let player = null;
+  try {
+    player = await playerRes.json();
+  } catch (_) {
+    throw new Error("Scrape.do player: không phải JSON hợp lệ.");
+  }
+
   const tracks = player?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
   if (!Array.isArray(tracks) || tracks.length === 0) {
     throw new Error("Scrape.do: không thấy phụ đề (captionTracks) trên video YouTube này.");
@@ -309,26 +332,15 @@ async function fetchFromScrapeDo(videoId, token) {
   }
   const capUrl = chosen.baseUrl.includes("fmt=") ? chosen.baseUrl : `${chosen.baseUrl}&fmt=json3`;
 
-  // Try direct caption fetch first (0 extra Scrape.do credits), fallback via Scrape.do if blocked
-  let raw = [];
-  try {
-    const directCapRes = await fetch(capUrl, {
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
-    });
-    if (directCapRes.ok) {
-      raw = parseYouTubeCaptionPayload(await directCapRes.text());
-    }
-  } catch (_) {}
-
-  if (!raw.length) {
-    const proxyCapUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&url=${encodeURIComponent(capUrl)}`;
-    const proxyCapRes = await fetch(proxyCapUrl);
-    if (!proxyCapRes.ok) {
-      throw new Error(`Scrape.do caption HTTP ${proxyCapRes.status}`);
-    }
-    raw = parseYouTubeCaptionPayload(await proxyCapRes.text());
+  // Use the SAME sticky sessionId so YouTube's ip= signature matches the proxy IP!
+  const proxyCapUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&sessionId=${sessionId}&extraHeaders=true&url=${encodeURIComponent(capUrl)}`;
+  const proxyCapRes = await fetch(proxyCapUrl, {
+    headers: { "sd-user-agent": androidUa },
+  });
+  if (!proxyCapRes.ok) {
+    throw new Error(`Scrape.do caption HTTP ${proxyCapRes.status}`);
   }
-
+  const raw = parseYouTubeCaptionPayload(await proxyCapRes.text());
   if (!raw.length) {
     throw new Error("Scrape.do: phụ đề rỗng.");
   }
