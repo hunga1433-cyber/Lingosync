@@ -2539,26 +2539,168 @@
       renderSlide();
     });
 
+    // ==================== LOCAL MP3/MP4 AUDIO EXTRACTOR & AUTO-SUB ====================
+    let localSttJobId = 0;
+
+    function encodeMonoWav16k(float32Samples, sampleRate) {
+      const numSamples = float32Samples.length;
+      const buffer = new ArrayBuffer(44 + numSamples * 2);
+      const view = new DataView(buffer);
+      const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + numSamples * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, numSamples * 2, true);
+      let offset = 44;
+      for (let i = 0; i < numSamples; i++) {
+        const s = Math.max(-1, Math.min(1, float32Samples[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        offset += 2;
+      }
+      return new Uint8Array(buffer);
+    }
+
+    function uint8ToBase64(bytes) {
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    }
+
+    async function autoTranscribeLocalMedia(file, jobId) {
+      const cacheKey = `lingosync_local_v1_${file.name}_${file.size}`;
+      const cached = await idbGetSub(cacheKey);
+      if (jobId !== localSttJobId) return;
+      if (cached && Array.isArray(cached.cues) && cached.cues.length) {
+        state.customLesson.cues = cached.cues;
+        state.customLesson.range = `${cached.cues.length} câu`;
+        state.activeCueIndex = 0;
+        renderTranscript();
+        updateProgressUI();
+        showToast(`Đã nạp ${cached.cues.length} câu từ bộ nhớ đệm (0 lượt API)!`);
+        return;
+      }
+
+      if (window.location.protocol !== "https:" || window.location.hostname.endsWith("github.io")) {
+        return;
+      }
+
+      try {
+        showToast("Đang giải mã âm thanh từ file MP3/MP4...");
+        const arrayBuf = await file.arrayBuffer();
+        if (jobId !== localSttJobId) return;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        await ctx.close().catch(() => {});
+        if (jobId !== localSttJobId) return;
+
+        // Downsample to 16kHz mono for crisp Whisper accuracy & tiny payload
+        const targetRate = 16000;
+        const length16k = Math.ceil(decoded.duration * targetRate);
+        const offline = new OfflineAudioContext(1, length16k, targetRate);
+        const src = offline.createBufferSource();
+        src.buffer = decoded;
+        src.connect(offline.destination);
+        src.start(0);
+        const rendered = await offline.startRendering();
+        const pcm = rendered.getChannelData(0);
+
+        const CHUNK_SEC = 75; // ~2.4MB WAV -> ~3.2MB base64 (safely under Vercel 4.5MB limit)
+        const chunkSamples = CHUNK_SEC * targetRate;
+        const totalChunks = Math.max(1, Math.ceil(pcm.length / chunkSamples));
+        const allCues = [];
+
+        for (let ci = 0; ci < totalChunks; ci++) {
+          if (jobId !== localSttJobId) return;
+          const startSample = ci * chunkSamples;
+          const slice = pcm.subarray(startSample, Math.min(pcm.length, startSample + chunkSamples));
+          const wavBytes = encodeMonoWav16k(slice, targetRate);
+          const audioBase64 = uint8ToBase64(wavBytes);
+          const offsetSec = ci * CHUNK_SEC;
+
+          showToast(`AI đang nghe & dịch phụ đề (${ci + 1}/${totalChunks})...`);
+          const resp = await fetch("/api/transcript", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "transcribe_chunk",
+              audioBase64,
+              mimeType: "audio/wav",
+              fileName: `chunk_${ci}.wav`,
+              offsetSec,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (jobId !== localSttJobId) return;
+          if (!resp.ok) {
+            throw new Error(data.error || `Lỗi máy chủ (${resp.status})`);
+          }
+          if (Array.isArray(data.cues) && data.cues.length) {
+            allCues.push(...data.cues);
+            state.customLesson.cues = allCues.slice();
+            state.customLesson.range = `${allCues.length} câu`;
+            renderTranscript();
+            updateProgressUI();
+          }
+        }
+
+        if (allCues.length) {
+          idbSetSub(cacheKey, { title: file.name, cues: allCues, savedAt: Date.now() });
+          showToast(`Hoàn tất! Đã tạo & lưu ${allCues.length} câu song ngữ.`);
+        } else {
+          state.customLesson.cues = [{ start: 0, end: 15, isSystemMsg: true, en: "Không nghe thấy lời thoại tiếng Anh trong tệp này.", vi: "Bạn có thể chọn file .SRT thủ công nếu có." }];
+          renderTranscript();
+        }
+      } catch (err) {
+        if (jobId !== localSttJobId) return;
+        state.customLesson.cues = [{
+          start: 0, end: 15, isSystemMsg: true,
+          en: `Không thể tự tách phụ đề file này: ${err.message || "Lỗi giải mã"}`,
+          vi: "Bạn vẫn có thể bấm 'Chọn .SRT / .VTT' để nạp phụ đề thủ công."
+        }];
+        renderTranscript();
+      }
+    }
+
     // Local Media + SRT Import
     el.inputMediaFile.addEventListener("change", (e) => {
       const file = e.target.files[0];
       if (!file) return;
       pausePlayback();
+      localSttJobId++;
+      const myJob = localSttJobId;
       const url = URL.createObjectURL(file);
       el.localVideo.src = url;
       state.isCustomMedia = true;
       state.mediaType = "html5";
-      if (!state.customLesson) {
+      state.youtubeVideoId = "";
+      const cleanTitle = file.name.replace(/\.[^.]+$/, "");
+      const hasExistingRealSubs = state.customLesson && Array.isArray(state.customLesson.cues) && state.customLesson.cues.length > 1 && !state.customLesson.cues[0]?.isSystemMsg && state.customLesson.part === "SRT";
+      if (!hasExistingRealSubs) {
         state.customLesson = {
           id: "custom",
           part: "LOCAL",
-          range: "FILE",
+          range: "MP3/MP4",
           category: file.name,
-          title: file.name,
+          title: cleanTitle,
           offsetSeconds: 0,
           questions: [],
-          cues: [{ start: 0, end: 15, en: "Đã tải tệp media. Hãy nhập thêm tệp phụ đề .SRT hoặc .VTT để đồng bộ lời thoại.", vi: file.name }]
+          cues: [{ start: 0, end: 15, isSystemMsg: true, en: "Đang tự động nghe & tạo phụ đề song ngữ từ file MP3/MP4...", vi: file.name }]
         };
+      } else {
+        state.customLesson.title = cleanTitle;
       }
       el.importStatus.textContent = `Đã tải media: ${file.name}`;
       state.currentTime = 0;
@@ -2566,12 +2708,18 @@
       renderSlide();
       renderTranscript();
       updateProgressUI();
-      showToast("Đã tải video/audio từ máy");
+      closeAllModals();
+      if (!hasExistingRealSubs) {
+        autoTranscribeLocalMedia(file, myJob);
+      } else {
+        showToast("Đã khớp file MP3/MP4 với phụ đề .SRT của bạn!");
+      }
     });
 
     el.inputSubFile.addEventListener("change", (e) => {
       const file = e.target.files[0];
       if (!file) return;
+      localSttJobId++;
       const reader = new FileReader();
       reader.onload = () => {
         const parsed = parseSubtitles(String(reader.result || ""));
@@ -2727,12 +2875,86 @@
       return true;
     }
 
+
+    // ==================== UNLIMITED ASYNC INDEXEDDB SUBTITLE VAULT ====================
+    const SUB_VAULT_DB = "PractiseflySubVault";
+    const SUB_VAULT_STORE = "subtitles";
+    let _subVaultPromise = null;
+
+    function openSubVault() {
+      if (_subVaultPromise) return _subVaultPromise;
+      _subVaultPromise = new Promise((resolve) => {
+        try {
+          if (!window.indexedDB) return resolve(null);
+          const req = indexedDB.open(SUB_VAULT_DB, 1);
+          req.onupgradeneeded = (ev) => {
+            const db = ev.target.result;
+            if (!db.objectStoreNames.contains(SUB_VAULT_STORE)) {
+              db.createObjectStore(SUB_VAULT_STORE);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+      return _subVaultPromise;
+    }
+
+    async function idbGetSub(key) {
+      try {
+        const db = await openSubVault();
+        if (db) {
+          const val = await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(SUB_VAULT_STORE, "readonly");
+              const req = tx.objectStore(SUB_VAULT_STORE).get(key);
+              req.onsuccess = () => resolve(req.result || null);
+              req.onerror = () => resolve(null);
+            } catch (_) {
+              resolve(null);
+            }
+          });
+          if (val) return val;
+        }
+      } catch (_) {}
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) return JSON.parse(raw);
+      } catch (_) {}
+      return null;
+    }
+
+    async function idbSetSub(key, data) {
+      try {
+        const db = await openSubVault();
+        if (db) {
+          await new Promise((resolve) => {
+            try {
+              const tx = db.transaction(SUB_VAULT_STORE, "readwrite");
+              tx.objectStore(SUB_VAULT_STORE).put(data, key);
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+            } catch (_) {
+              resolve(false);
+            }
+          });
+          return;
+        }
+      } catch (_) {}
+      try {
+        if (Array.isArray(data?.cues) && data.cues.length <= 1800) {
+          localStorage.setItem(key, JSON.stringify(data));
+        }
+      } catch (_) {}
+    }
+
     async function fetchSocialTranscript(social) {
       const cacheKey = "lingosync_social_v2_" + social.url;
       try {
-        const cached = localStorage.getItem(cacheKey);
-        if (cached) {
-          const data = JSON.parse(cached);
+        const data = await idbGetSub(cacheKey);
+        if (data) {
           if (Array.isArray(data.cues) && data.cues.length && state.customLesson) {
             const cachedUrls = Array.isArray(data.directVideoUrls) && data.directVideoUrls.length
               ? data.directVideoUrls
@@ -2779,15 +3001,14 @@
           mountSocialEmbed(social);
         }
         if (resp.ok && Array.isArray(data.cues) && data.cues.length) {
-          try {
-            localStorage.setItem(cacheKey, JSON.stringify({
-              cues: data.cues,
-              embedUrl: data.embedUrl || social.embedUrl,
-              directVideoUrl: data.directVideoUrl || null,
-              directVideoUrls: directList,
-              cachedAt: Date.now()
-            }));
-          } catch (_) {}
+          idbSetSub(cacheKey, {
+            title: data.title || "",
+            cues: data.cues,
+            embedUrl: data.embedUrl || social.embedUrl,
+            directVideoUrl: data.directVideoUrl || null,
+            directVideoUrls: directList,
+            cachedAt: Date.now()
+          });
           if (data.title && state.customLesson) {
             state.customLesson.title = data.title;
             updateLandscapeMeta();
@@ -2992,12 +3213,12 @@
       const cacheKey = "lingosync_sub_v4_" + videoId;
       if (!useAi) {
         try {
-          const cached = localStorage.getItem(cacheKey);
-          if (cached) {
-            const data = JSON.parse(cached);
+          const data = await idbGetSub(cacheKey);
+          if (data) {
             if (Array.isArray(data.cues) && data.cues.length && state.youtubeVideoId === videoId && state.customLesson) {
               state.customLesson.cues = data.cues;
               state.customLesson.title = data.title || state.customLesson.title;
+          if (data.title) { recordWatchHistory(videoId, data.title); updateLandscapeMeta(); }
               state.customLesson.range = `${data.cues.length} câu`;
               state.activeCueIndex = findCueIndexAt(state.currentTime);
               renderTranscript();
@@ -3015,8 +3236,7 @@
         const data = await resp.json().catch(() => ({}));
         if (state.youtubeVideoId !== videoId || !state.customLesson) return;
         if (resp.ok && Array.isArray(data.cues) && data.cues.length) {
-          const hasVi = data.cues.some((c) => c.vi && c.vi.length > 1);
-          if (hasVi && data.cues.length <= 1800) { try { localStorage.setItem(cacheKey, JSON.stringify({ title: data.title, cues: data.cues })); } catch (_) {} }
+          idbSetSub(cacheKey, { title: data.title || "", cues: data.cues, savedAt: Date.now() });
           state.customLesson.cues = data.cues;
           state.customLesson.title = data.title || state.customLesson.title;
           state.customLesson.range = `${data.cues.length} câu`;
@@ -3793,14 +4013,12 @@
             });
           }
           syncOverlayAndMeta();
-          // Only cache to localStorage for reasonably sized transcripts (<= 1800 cues) to avoid main-thread freeze
-          if (vidSnapshot && cues.length <= 1800) {
+          // Save asynchronously to IndexedDB (unlimited size, zero main-thread lag even for 4,000+ cues)
+          if (vidSnapshot) {
             clearTimeout(window._subCacheTimer);
             window._subCacheTimer = setTimeout(() => {
-              try {
-                localStorage.setItem("lingosync_sub_v4_" + vidSnapshot, JSON.stringify({ title: lesson.title, cues }));
-              } catch (_) {}
-            }, 4000);
+              idbSetSub("lingosync_sub_v4_" + vidSnapshot, { title: lesson.title || "", cues, savedAt: Date.now() });
+            }, 2500);
           }
         }
       } catch (_) {
@@ -3816,19 +4034,76 @@
       if (h) watchHistory = JSON.parse(h) || [];
     } catch (_) {}
 
+    const _oembedPending = new Set();
+
+    async function enrichYouTubeTitleViaOembed(videoId) {
+      if (!videoId || _oembedPending.has(videoId)) return;
+      _oembedPending.add(videoId);
+      try {
+        const r = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&format=json`);
+        if (!r.ok) return;
+        const meta = await r.json();
+        const realTitle = String(meta?.title || "").trim();
+        const realAuthor = String(meta?.author_name || "").trim();
+        if (!realTitle) return;
+        let changed = false;
+        watchHistory = watchHistory.map((item) => {
+          if (item.videoId === videoId) {
+            changed = true;
+            return { ...item, title: realTitle, channel: realAuthor || item.channel || "YouTube" };
+          }
+          return item;
+        });
+        if (changed) {
+          try { localStorage.setItem("lingosync_watch_history", JSON.stringify(watchHistory)); } catch (_) {}
+          const histPane = document.getElementById("ytHistoryPane");
+          if (histPane && !histPane.classList.contains("hidden")) {
+            renderVideoCards(histPane, watchHistory, "Chưa có lịch sử xem YouTube.");
+          }
+        }
+        if (state.youtubeVideoId === videoId && state.customLesson && (!state.customLesson.title || state.customLesson.title.startsWith("YouTube:"))) {
+          state.customLesson.title = realTitle;
+          updateLandscapeMeta();
+        }
+      } catch (_) {
+      } finally {
+        _oembedPending.delete(videoId);
+      }
+    }
+
+    function backfillWatchHistoryTitles() {
+      watchHistory.forEach((item) => {
+        if (item?.videoId && (!item.title || /^YouTube:\s*[a-zA-Z0-9_-]{11}$/.test(item.title))) {
+          enrichYouTubeTitleViaOembed(item.videoId);
+        }
+      });
+    }
+
     function recordWatchHistory(videoId, title, channel = "", duration = "") {
       if (!videoId) return;
+      const existing = watchHistory.find((x) => x.videoId === videoId);
+      const isPlaceholder = !title || /^YouTube:\s*[a-zA-Z0-9_-]{11}$/.test(title);
+      const existingReal = existing && existing.title && !/^YouTube:\s*[a-zA-Z0-9_-]{11}$/.test(existing.title);
+      const finalTitle = !isPlaceholder ? title : (existingReal ? existing.title : `YouTube: ${videoId}`);
+      const finalChannel = channel || (existing && existing.channel) || "";
+      const finalDuration = duration || (existing && existing.duration) || "";
       watchHistory = watchHistory.filter((x) => x.videoId !== videoId);
       watchHistory.unshift({
         videoId,
-        title: title || `YouTube: ${videoId}`,
-        channel,
-        duration,
+        title: finalTitle,
+        channel: finalChannel,
+        duration: finalDuration,
         thumbnail: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
       });
       watchHistory = watchHistory.slice(0, 30);
       try { localStorage.setItem("lingosync_watch_history", JSON.stringify(watchHistory)); } catch (_) {}
+      if (/^YouTube:\s*[a-zA-Z0-9_-]{11}$/.test(finalTitle)) {
+        enrichYouTubeTitleViaOembed(videoId);
+      }
     }
+
+    // Automatically replace old "YouTube: <ID>" history titles on startup
+    setTimeout(backfillWatchHistoryTitles, 800);
 
     function renderVideoCards(container, list, emptyMsg) {
       if (!list.length) {
