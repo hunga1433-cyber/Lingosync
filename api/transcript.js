@@ -288,7 +288,8 @@ async function fetchFromScrapeDo(videoId, token) {
   const sessionId = Math.floor(Math.random() * 900000) + 10000;
   const androidUa = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)";
   const playerTarget = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
-  const playerProxyUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&sessionId=${sessionId}&extraHeaders=true&url=${encodeURIComponent(playerTarget)}`;
+  // Use Scrape.do residential proxy (super=true) + US geo + sticky sessionId to bypass YouTube datacenter LOGIN_REQUIRED block
+  const playerProxyUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&super=true&geoCode=us&sessionId=${sessionId}&extraHeaders=true&url=${encodeURIComponent(playerTarget)}`;
 
   const playerRes = await fetch(playerProxyUrl, {
     method: "POST",
@@ -322,7 +323,9 @@ async function fetchFromScrapeDo(videoId, token) {
 
   const tracks = player?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
   if (!Array.isArray(tracks) || tracks.length === 0) {
-    throw new Error("Scrape.do: không thấy phụ đề (captionTracks) trên video YouTube này.");
+    const pStatus = player?.playabilityStatus?.status || "";
+    const pReason = player?.playabilityStatus?.reason || "";
+    throw new Error(`Scrape.do: không thấy captionTracks (${pStatus} ${pReason}).`.trim());
   }
   const manualEn = tracks.find((t) => /^en(-|$)/i.test(t.languageCode || "") && t.kind !== "asr");
   const asrEn = tracks.find((t) => /^en(-|$)/i.test(t.languageCode || ""));
@@ -332,15 +335,27 @@ async function fetchFromScrapeDo(videoId, token) {
   }
   const capUrl = chosen.baseUrl.includes("fmt=") ? chosen.baseUrl : `${chosen.baseUrl}&fmt=json3`;
 
-  // Use the SAME sticky sessionId so YouTube's ip= signature matches the proxy IP!
-  const proxyCapUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&sessionId=${sessionId}&extraHeaders=true&url=${encodeURIComponent(capUrl)}`;
-  const proxyCapRes = await fetch(proxyCapUrl, {
-    headers: { "sd-user-agent": androidUa },
-  });
-  if (!proxyCapRes.ok) {
-    throw new Error(`Scrape.do caption HTTP ${proxyCapRes.status}`);
+  // 1) Try direct caption fetch first (0 extra Scrape.do credits)
+  let raw = [];
+  try {
+    const directRes = await fetch(capUrl, { headers: { "User-Agent": androidUa } });
+    if (directRes.ok) {
+      raw = parseYouTubeCaptionPayload(await directRes.text());
+    }
+  } catch (_) {}
+
+  // 2) Fallback via Scrape.do residential sticky session (exact same IP)
+  if (!raw.length) {
+    const proxyCapUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&super=true&geoCode=us&sessionId=${sessionId}&extraHeaders=true&url=${encodeURIComponent(capUrl)}`;
+    const proxyCapRes = await fetch(proxyCapUrl, {
+      headers: { "sd-user-agent": androidUa },
+    });
+    if (!proxyCapRes.ok) {
+      throw new Error(`Scrape.do caption HTTP ${proxyCapRes.status}`);
+    }
+    raw = parseYouTubeCaptionPayload(await proxyCapRes.text());
   }
-  const raw = parseYouTubeCaptionPayload(await proxyCapRes.text());
+
   if (!raw.length) {
     throw new Error("Scrape.do: phụ đề rỗng.");
   }
