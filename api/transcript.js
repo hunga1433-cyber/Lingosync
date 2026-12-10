@@ -286,7 +286,7 @@ function extractBalancedJsonObject(html, marker) {
 
 async function fetchFromScrapeDo(videoId, token) {
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}&hl=en`;
-  const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(watchUrl)}`;
+  const apiUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&url=${encodeURIComponent(watchUrl)}`;
   const pageRes = await fetch(apiUrl, {
     headers: { "Accept-Language": "en-US,en;q=0.9" },
   });
@@ -321,7 +321,7 @@ async function fetchFromScrapeDo(videoId, token) {
   } catch (_) {}
 
   if (!raw.length) {
-    const proxyCapUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(capUrl)}`;
+    const proxyCapUrl = `https://api.scrape.do/?token=${encodeURIComponent(token)}&geoCode=us&url=${encodeURIComponent(capUrl)}`;
     const proxyCapRes = await fetch(proxyCapUrl);
     if (!proxyCapRes.ok) {
       throw new Error(`Scrape.do caption HTTP ${proxyCapRes.status}`);
@@ -1365,7 +1365,7 @@ export default async function handler(req, res) {
 
     try {
       const merged = mergeIntoSentences(result.raw);
-      const INITIAL_TRANSLATE = 80;
+      const INITIAL_TRANSLATE = 25;
       const initialVi = await translateLinesSmart(merged.slice(0, INITIAL_TRANSLATE).map((c) => c.en));
       const cues = merged.map((c, idx) => ({
         start: Number(c.start.toFixed(2)),
@@ -1410,7 +1410,7 @@ export default async function handler(req, res) {
     }
     if (!result) return res.status(404).json({ error: errors.join(" | ") || "Không tách được lời thoại từ Google Drive." });
     const merged = mergeIntoSentences(result.raw);
-    const INITIAL_TRANSLATE = 80;
+    const INITIAL_TRANSLATE = 25;
     const initialVi = await translateLinesSmart(merged.slice(0, INITIAL_TRANSLATE).map((c) => c.en));
     const cues = merged.map((c, idx) => ({
       start: Number(c.start.toFixed(2)),
@@ -1485,7 +1485,7 @@ export default async function handler(req, res) {
   // No sentence limit! Supports 2h, 3h, 8h+ videos cleanly.
   // Translate first 80 cues immediately (~1.5s) and let frontend translate further windows on demand!
   const merged = mergeIntoSentences(result.raw);
-  const INITIAL_TRANSLATE = 80;
+  const INITIAL_TRANSLATE = 25;
   const initialVi = await translateLinesSmart(merged.slice(0, INITIAL_TRANSLATE).map((c) => c.en));
   const cues = merged.map((c, idx) => ({
     start: Number(c.start.toFixed(2)),
