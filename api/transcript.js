@@ -1229,6 +1229,126 @@ async function handleMediaProxy(req, res, targetUrl) {
   }
 }
 
+
+async function transcribeAudioBuffer(audioBuf, mimeType, fileName) {
+  const groqKey = (process.env.GROQ_API_KEY || "").trim();
+  const deepgramKey = (process.env.DEEPGRAM_API_KEY || "").trim();
+  const geminiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    process.env.GEMINI_KEY ||
+    ""
+  ).trim();
+
+  const errs = [];
+
+  // 1) Groq Whisper (Free 8 hours/day, resets daily, ultra fast for <=4MB chunks)
+  if (groqKey) {
+    try {
+      const form = new FormData();
+      form.append("file", new Blob([audioBuf], { type: mimeType || "audio/wav" }), fileName || "audio.wav");
+      form.append("model", "whisper-large-v3-turbo");
+      form.append("response_format", "verbose_json");
+      form.append("timestamp_granularities[]", "segment");
+      const r = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${groqKey}` },
+        body: form,
+      });
+      if (!r.ok) throw new Error(`Groq HTTP ${r.status}`);
+      const data = await r.json();
+      const segs = Array.isArray(data?.segments) ? data.segments : [];
+      const raw = segs
+        .map((s) => ({
+          start: Number(s.start || 0),
+          end: Math.max(Number(s.start || 0) + 0.5, Number(s.end || Number(s.start || 0) + 2)),
+          text: String(s.text || "").replace(/\s+/g, " ").trim(),
+        }))
+        .filter((s) => s.text);
+      if (raw.length) return { source: "groq-local", raw };
+      if (data?.text && String(data.text).trim()) {
+        return { source: "groq-local", raw: [{ start: 0, end: 10, text: String(data.text).trim() }] };
+      }
+      throw new Error("Groq trả về phụ đề rỗng.");
+    } catch (e) {
+      errs.push(e.message);
+    }
+  }
+
+  // 2) Deepgram Nova-3 backup
+  if (deepgramKey) {
+    try {
+      const r = await fetch("https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&utterances=true&detect_language=true", {
+        method: "POST",
+        headers: {
+          Authorization: `Token ${deepgramKey}`,
+          "Content-Type": mimeType || "audio/wav",
+        },
+        body: audioBuf,
+      });
+      if (!r.ok) throw new Error(`Deepgram HTTP ${r.status}`);
+      const data = await r.json();
+      const utts = data?.results?.utterances;
+      let raw = [];
+      if (Array.isArray(utts) && utts.length) {
+        raw = utts
+          .map((u) => ({
+            start: Number(u.start || 0),
+            end: Math.max(Number(u.start || 0) + 0.5, Number(u.end || 0)),
+            text: String(u.transcript || "").replace(/\s+/g, " ").trim(),
+          }))
+          .filter((s) => s.text);
+      } else {
+        const alt = data?.results?.channels?.[0]?.alternatives?.[0];
+        if (alt?.transcript && String(alt.transcript).trim()) {
+          raw = [{ start: 0, end: 10, text: String(alt.transcript).trim() }];
+        }
+      }
+      if (raw.length) return { source: "deepgram-local", raw };
+      throw new Error("Deepgram trả về phụ đề rỗng.");
+    } catch (e) {
+      errs.push(e.message);
+    }
+  }
+
+  // 3) Gemini inline audio backup
+  if (geminiKey) {
+    try {
+      const b64 = audioBuf.toString("base64");
+      const out = await callGeminiWithAutoModel(
+        geminiKey,
+        [
+          {
+            role: "user",
+            parts: [
+              { inlineData: { mimeType: mimeType || "audio/wav", data: b64 } },
+              {
+                text: 'Transcribe the spoken audio with accurate timestamps. Return ONLY a JSON array of objects: [{"start": 0.0, "end": 3.5, "text": "exact spoken sentence"}]. No markdown fences.',
+              },
+            ],
+          },
+        ],
+        { temperature: 0.1, responseMimeType: "application/json" }
+      );
+      const parsed = JSON.parse(String(out.text || "[]").replace(/^\s*```json\s*/i, "").replace(/```\s*$/, "").trim());
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.segments) ? parsed.segments : [];
+      const raw = list
+        .map((s) => ({
+          start: Number(s.start || 0),
+          end: Math.max(Number(s.start || 0) + 0.5, Number(s.end || Number(s.start || 0) + 2)),
+          text: String(s.text || "").replace(/\s+/g, " ").trim(),
+        }))
+        .filter((s) => s.text);
+      if (raw.length) return { source: `gemini-local (${out.model})`, raw };
+    } catch (e) {
+      errs.push(e.message);
+    }
+  }
+
+  throw new Error(errs.join(" | ") || "Chưa cấu hình GROQ_API_KEY, DEEPGRAM_API_KEY hoặc GEMINI_API_KEY trên Vercel.");
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -1240,6 +1360,25 @@ export default async function handler(req, res) {
     try {
       let body = req.body;
       if (typeof body === "string") body = JSON.parse(body);
+
+      if (body?.action === "transcribe_chunk") {
+        const audioBase64 = String(body.audioBase64 || "").trim();
+        if (!audioBase64) return res.status(400).json({ error: "Thiếu dữ liệu âm thanh." });
+        const mimeType = String(body.mimeType || "audio/wav").trim();
+        const fileName = String(body.fileName || "chunk.wav").trim();
+        const offsetSec = Number(body.offsetSec || 0);
+        const audioBuf = Buffer.from(audioBase64, "base64");
+        if (!audioBuf.length) return res.status(400).json({ error: "Dữ liệu âm thanh rỗng." });
+        const stt = await transcribeAudioBuffer(audioBuf, mimeType, fileName);
+        const merged = mergeIntoSentences(stt.raw).map((c) => ({
+          start: Number((c.start + offsetSec).toFixed(2)),
+          end: Number((c.end + offsetSec).toFixed(2)),
+          en: c.en,
+        }));
+        const viList = await translateLinesSmart(merged.map((c) => c.en));
+        const cues = merged.map((c, i) => ({ ...c, vi: viList[i] || "" }));
+        return res.status(200).json({ source: stt.source, cues });
+      }
 
       if (body?.action === "explain") {
         const en = String(body.en || "").trim().slice(0, 600);
