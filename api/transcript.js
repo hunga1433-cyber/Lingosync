@@ -923,7 +923,7 @@ async function resolveGoogleDriveDirectUrl(fileId) {
 // ==================== GEMINI AUTO-MODEL SCANNER & CLIENT ====================
 function getGeminiApiKey() {
   return (
-    getGeminiApiKey() ||
+    process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
     process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
     process.env.GEMINI_KEY ||
