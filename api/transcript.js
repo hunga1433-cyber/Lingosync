@@ -232,20 +232,32 @@ function parseYouTubeCaptionPayload(textBody) {
         const dur = Math.max(0.4, Number(ev.dDurationMs || 2500) / 1000);
         raw.push({ start, end: start + dur, text });
       }
-      return raw;
+      if (raw.length) return raw;
     } catch (_) {}
   }
-  // Fallback XML format (<text start="1.23" dur="2.5">Hello</text>)
-  const raw = [];
-  const re = /<text\s+[^>]*start="([0-9.]+)"[^>]*(?:dur="([0-9.]+)")?[^>]*>([\s\S]*?)<\/text>/gi;
+
+  // XML SRV3 format (YouTube ANDROID default): <p t="1230" d="2500"><s>Hello </s><s>world</s></p>
+  const srv3 = [];
+  const pRe = /<p\s+[^>]*t="([0-9]+)"[^>]*(?:d="([0-9]+)")?[^>]*>([\s\S]*?)<\/p>/gi;
   let m;
-  while ((m = re.exec(trimmed)) !== null) {
+  while ((m = pRe.exec(trimmed)) !== null) {
+    const start = Number(m[1] || 0) / 1000;
+    const dur = Math.max(0.4, Number(m[2] || 2500) / 1000);
+    const text = decodeHtmlEntitiesBasic(m[3].replace(/<[^>]+>/g, " "));
+    if (text) srv3.push({ start, end: start + dur, text });
+  }
+  if (srv3.length) return srv3;
+
+  // XML SRV1 format: <text start="1.23" dur="2.5">Hello</text>
+  const srv1 = [];
+  const tRe = /<text\s+[^>]*start="([0-9.]+)"[^>]*(?:dur="([0-9.]+)")?[^>]*>([\s\S]*?)<\/text>/gi;
+  while ((m = tRe.exec(trimmed)) !== null) {
     const start = Number(m[1] || 0);
     const dur = Math.max(0.4, Number(m[2] || 2.5));
     const text = decodeHtmlEntitiesBasic(m[3].replace(/<[^>]+>/g, " "));
-    if (text) raw.push({ start, end: start + dur, text });
+    if (text) srv1.push({ start, end: start + dur, text });
   }
-  return raw;
+  return srv1;
 }
 
 function extractBalancedJsonObject(html, marker) {
@@ -333,7 +345,7 @@ async function fetchFromScrapeDo(videoId, token) {
   if (!chosen?.baseUrl) {
     throw new Error("Scrape.do: thiếu baseUrl phụ đề.");
   }
-  const capUrl = chosen.baseUrl.includes("fmt=") ? chosen.baseUrl : `${chosen.baseUrl}&fmt=json3`;
+  const capUrl = chosen.baseUrl.replace(/([?&])fmt=[^&]*/gi, "$1").replace(/[?&]+$/, "") + (chosen.baseUrl.includes("?") ? "&fmt=json3" : "?fmt=json3");
 
   // 1) Try direct caption fetch first (0 extra Scrape.do credits)
   let raw = [];
@@ -401,7 +413,7 @@ async function fetchYouTubeTranscriptDirect(videoId) {
   if (!chosen?.baseUrl) {
     throw new Error("YouTube direct: thiếu baseUrl phụ đề.");
   }
-  const capUrl = chosen.baseUrl.includes("fmt=") ? chosen.baseUrl : `${chosen.baseUrl}&fmt=json3`;
+  const capUrl = chosen.baseUrl.replace(/([?&])fmt=[^&]*/gi, "$1").replace(/[?&]+$/, "") + (chosen.baseUrl.includes("?") ? "&fmt=json3" : "?fmt=json3");
   const capRes = await fetch(capUrl, {
     headers: { "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14)" },
   });
