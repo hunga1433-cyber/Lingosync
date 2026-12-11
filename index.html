@@ -1,3 +1,4 @@
+```html
 <!DOCTYPE html>
 <html lang="vi" class="dark">
 <head>
@@ -3414,6 +3415,19 @@
             onReady: (evt) => {
               ytReady = true;
               evt.target.setPlaybackRate(state.playbackRate);
+              if (state.pendingResumeTime > 0) {
+                const resumeSec = state.pendingResumeTime;
+                state.pendingResumeTime = 0;
+                try {
+                  evt.target.seekTo(resumeSec, true);
+                  evt.target.pauseVideo();
+                } catch (_) {}
+                state.currentTime = resumeSec;
+                state.activeCueIndex = findCueIndexAt(resumeSec);
+                renderTranscript();
+                scrollToActiveCue(false);
+              }
+              saveActiveSession(true);
               updateProgressUI();
             },
             onStateChange: (evt) => {
@@ -3426,6 +3440,7 @@
               } else if (evt.data === window.YT.PlayerState.PAUSED || evt.data === window.YT.PlayerState.ENDED) {
                 state.isPlaying = false;
                 clearInterval(ytSyncInterval);
+                saveActiveSession(true);
                 updateProgressUI();
               }
             },
@@ -3443,6 +3458,7 @@
       ytSyncInterval = setInterval(() => {
         if (state.mediaType !== "youtube" || !ytPlayer || !ytReady || typeof ytPlayer.getCurrentTime !== "function") return;
         const t = ytPlayer.getCurrentTime();
+        saveActiveSession(false);
         if (isNaN(t)) return;
         state.currentTime = t;
         const cues = getLesson().cues;
@@ -3493,6 +3509,7 @@
               state.activeCueIndex = findCueIndexAt(state.currentTime);
               renderTranscript();
               updateProgressUI();
+              setTimeout(() => scrollToActiveCue(false), 60);
               showToast(`Đã nạp ${data.cues.length} câu từ bộ nhớ đệm (0 lượt API)!`);
               return;
             }
@@ -3543,10 +3560,41 @@
       }
     }
 
+    const LAST_SESSION_KEY = "lingosync_last_session_v1";
+    let _lastSessionSaveAt = 0;
+
+    function saveActiveSession(force = false) {
+      try {
+        const now = Date.now();
+        if (!force && now - _lastSessionSaveAt < 3000) return;
+        _lastSessionSaveAt = now;
+        if (state.isCustomMedia && state.currentMediaUrl) {
+          sessionStorage.setItem(LAST_SESSION_KEY, JSON.stringify({
+            mediaType: state.mediaType,
+            url: state.currentMediaUrl,
+            videoId: state.youtubeVideoId || null,
+            title: state.customLesson?.title || "",
+            time: Math.max(0, Number(state.currentTime) || 0),
+            playbackRate: state.playbackRate || 1,
+            savedAt: now
+          }));
+        } else if (!state.isCustomMedia) {
+          sessionStorage.setItem(LAST_SESSION_KEY, JSON.stringify({
+            mediaType: "builtin",
+            lessonIndex: state.lessonIndex || 0,
+            time: Math.max(0, Number(state.currentTime) || 0),
+            playbackRate: state.playbackRate || 1,
+            savedAt: now
+          }));
+        }
+      } catch (_) {}
+    }
+
     function loadVideoFromUrl(rawUrl, subText) {
       const url = normalizeUrlInput(rawUrl);
       if (!url) return;
       pausePlayback();
+      state.currentMediaUrl = url;
 
       let cues = [];
       if (subText && subText.trim()) {
@@ -3565,7 +3613,7 @@
 
       const ytId = extractYouTubeId(url);
       state.isCustomMedia = true;
-      state.currentTime = 0;
+      state.currentTime = state.pendingResumeTime > 0 ? state.pendingResumeTime : 0;
       state.activeCueIndex = 0;
       state.quizAnswers = {};
       state.quizChecked = false;
@@ -4636,6 +4684,57 @@
         }
       } catch (_) {}
     })();
+
+    // Save active playback session whenever user switches away to another app or browser kills background tab
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) saveActiveSession(true);
+    });
+    window.addEventListener("pagehide", () => saveActiveSession(true));
+    window.addEventListener("beforeunload", () => saveActiveSession(true));
+
+    // Auto-resume last active video & timestamp if Android/iOS reloaded the app from background
+    (function restoreLastActiveSession() {
+      try {
+        if (state.isCustomMedia) return; // Incoming Android Share already loaded a video
+        try { localStorage.removeItem(LAST_SESSION_KEY); } catch (_) {}
+        const raw = sessionStorage.getItem(LAST_SESSION_KEY);
+        if (!raw) return;
+        const session = JSON.parse(raw);
+        if (!session) return;
+        if (session.playbackRate) state.playbackRate = Number(session.playbackRate) || 1;
+        if (session.url && session.mediaType !== "builtin") {
+          const resumeSec = Math.max(0, Number(session.time) || 0);
+          state.pendingResumeTime = resumeSec;
+          loadVideoFromUrl(session.url, "");
+          if (state.customLesson && session.title && !session.title.startsWith("YouTube: ")) {
+            state.customLesson.title = session.title;
+            renderTranscript();
+          }
+          // Also restore timestamp for HTML5 <video> (Google Drive / Social) once metadata loads
+          if (el.localVideo && state.mediaType !== "youtube" && resumeSec > 0) {
+            const onMeta = () => {
+              if (state.pendingResumeTime > 0) {
+                try { el.localVideo.currentTime = state.pendingResumeTime; } catch (_) {}
+                state.currentTime = state.pendingResumeTime;
+                state.activeCueIndex = findCueIndexAt(state.currentTime);
+                state.pendingResumeTime = 0;
+                renderTranscript();
+                updateProgressUI();
+                scrollToActiveCue(false);
+              }
+            };
+            el.localVideo.addEventListener("loadedmetadata", onMeta, { once: true });
+          }
+        } else if (session.mediaType === "builtin" && Number(session.time) > 0) {
+          state.currentTime = Number(session.time);
+          state.activeCueIndex = findCueIndexAt(state.currentTime);
+          renderTranscript();
+          updateProgressUI();
+          setTimeout(() => scrollToActiveCue(false), 80);
+        }
+      } catch (_) {}
+    })();
   </script>
 </body>
 </html>
+```
