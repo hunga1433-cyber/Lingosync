@@ -490,7 +490,7 @@
       <video id="localVideo" class="hidden w-full h-full object-contain bg-black" playsinline preload="metadata"></video>
       <!-- Native HTML5 Audio Element (keeps playing in background on Android/iOS lock screen & laptop tabs) -->
       <audio id="localAudio" preload="metadata" playsinline></audio>
-      <div id="audioStage" class="hidden w-full h-full bg-gradient-to-br from-[#0f172a] via-[#131b2e] to-[#0b101b] flex flex-col items-center justify-center p-5 text-center relative overflow-hidden">
+      <div id="audioStage" class="hidden w-full h-full bg-gradient-to-br from-[#0f172a] via-[#131b2e] to-[#0b101b] flex flex-col items-center justify-start pt-4 pb-16 px-4 text-center relative overflow-hidden">
         <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-500/25 to-purple-500/25 border border-blue-400/30 flex items-center justify-center shadow-[0_0_30px_rgba(59,130,246,0.25)] mb-3">
           <svg class="w-8 h-8 text-blue-400" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2z" />
@@ -586,7 +586,7 @@
       </div>
 
       <!-- LIVE BILINGUAL SUBTITLE OVERLAY ON VIDEO (Works on BOTH Mobile & Laptop!) -->
-      <div id="landscapeSubOverlay" class="pointer-events-none absolute inset-x-0 bottom-2 sm:bottom-14 z-10 flex flex-col items-center justify-end px-3 sm:px-12 text-center gap-0.5 sm:gap-1">
+      <div id="landscapeSubOverlay" class="pointer-events-none absolute inset-x-0 bottom-[66px] sm:bottom-16 z-10 flex flex-col items-center justify-end px-3 sm:px-12 text-center gap-0.5 sm:gap-1">
         <div id="overlaySubEn" class="max-w-[95%] px-2.5 sm:px-3 py-0.5 sm:py-1 rounded-md bg-black/75 text-white font-bold text-[12px] sm:text-[15px] lg:text-[18px] leading-snug shadow-lg"></div>
         <div id="overlaySubVi" class="max-w-[95%] px-2.5 sm:px-3 py-0.5 rounded-md bg-black/65 text-gray-200 font-medium text-[10.5px] sm:text-[12.5px] lg:text-[14px] leading-snug shadow"></div>
       </div>
@@ -2751,7 +2751,9 @@
 
     async function autoTranscribeLocalMedia(file, jobId) {
       const cacheKey = `lingosync_local_v1_${file.name}_${file.size}`;
-      const cached = await idbGetSub(cacheKey);
+      const nameFallbackKey = `lingosync_local_name_${String(file.name || "").trim().toLowerCase()}`;
+      state.activeSubCacheKey = cacheKey;
+      const cached = (await idbGetSub(cacheKey)) || (await idbGetSub(nameFallbackKey));
       if (jobId !== localSttJobId) return;
       if (cached && Array.isArray(cached.cues) && cached.cues.length) {
         state.customLesson.cues = cached.cues;
@@ -2822,13 +2824,16 @@
             allCues.push(...data.cues);
             state.customLesson.cues = allCues.slice();
             state.customLesson.range = `${allCues.length} câu`;
+            idbSetSub(cacheKey, { title: file.name, cues: allCues.slice(), savedAt: Date.now() });
+            idbSetSub(nameFallbackKey, { title: file.name, cues: allCues.slice(), savedAt: Date.now() });
             renderTranscript();
             updateProgressUI();
           }
         }
 
         if (allCues.length) {
-          idbSetSub(cacheKey, { title: file.name, cues: allCues, savedAt: Date.now() });
+          await idbSetSub(cacheKey, { title: file.name, cues: allCues, savedAt: Date.now() });
+          await idbSetSub(nameFallbackKey, { title: file.name, cues: allCues, savedAt: Date.now() });
           showToast(`Hoàn tất! Đã tạo & lưu ${allCues.length} câu song ngữ.`);
         } else {
           state.customLesson.cues = [{ start: 0, end: 15, isSystemMsg: true, en: "Không nghe thấy lời thoại tiếng Anh trong tệp này.", vi: "Bạn có thể chọn file .SRT thủ công nếu có." }];
@@ -2937,11 +2942,19 @@
         state.currentTime = 0;
         state.activeCueIndex = 0;
         el.importStatus.textContent = `Đã nạp ${parsed.length} dòng phụ đề từ ${file.name}`;
+        const srtKey = state.youtubeVideoId
+          ? ("lingosync_sub_v4_" + state.youtubeVideoId)
+          : (state.customLesson?.id?.startsWith("drive-")
+              ? ("lingosync_drive_v1_" + state.customLesson.id.slice(6))
+              : (state.activeSubCacheKey || null));
+        if (srtKey) {
+          idbSetSub(srtKey, { title: state.customLesson.title || file.name, cues: parsed, savedAt: Date.now() });
+        }
         renderSlide();
         renderTranscript();
         updateProgressUI();
         closeAllModals();
-        showToast(`Đã nhập ${parsed.length} câu phụ đề`);
+        showToast(`Đã nhập & lưu ${parsed.length} câu phụ đề`);
       };
       reader.readAsText(file);
     });
@@ -3095,7 +3108,8 @@
       }
     }
 
-    function openSubVault() {
+    function openSubVault(forceReopen = false) {
+      if (forceReopen) _subVaultPromise = null;
       if (_subVaultPromise) return _subVaultPromise;
       _subVaultPromise = new Promise((resolve) => {
         try {
@@ -3107,32 +3121,58 @@
               db.createObjectStore(SUB_VAULT_STORE);
             }
           };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
+          req.onsuccess = () => {
+            const db = req.result;
+            db.onclose = () => { _subVaultPromise = null; };
+            db.onversionchange = () => {
+              try { db.close(); } catch (_) {}
+              _subVaultPromise = null;
+            };
+            resolve(db);
+          };
+          req.onerror = () => { _subVaultPromise = null; resolve(null); };
+          req.onblocked = () => { _subVaultPromise = null; resolve(null); };
         } catch (_) {
+          _subVaultPromise = null;
           resolve(null);
         }
       });
       return _subVaultPromise;
     }
 
-    async function idbGetSub(key) {
-      try {
-        const db = await openSubVault();
-        if (db) {
-          const val = await new Promise((resolve) => {
+    async function runIdbOp(mode, fn) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const db = await openSubVault(attempt === 1);
+          if (!db) return { ok: false, value: null };
+          const res = await new Promise((resolve) => {
             try {
-              const tx = db.transaction(SUB_VAULT_STORE, "readonly");
-              const req = tx.objectStore(SUB_VAULT_STORE).get(key);
-              req.onsuccess = () => resolve(req.result || null);
-              req.onerror = () => resolve(null);
+              const tx = db.transaction(SUB_VAULT_STORE, mode);
+              const store = tx.objectStore(SUB_VAULT_STORE);
+              fn(store, tx, resolve);
             } catch (_) {
-              resolve(null);
+              resolve({ ok: false, retry: true, value: null });
             }
           });
-          if (val) return val;
+          if (res && res.retry && attempt === 0) {
+            _subVaultPromise = null;
+            continue;
+          }
+          return res || { ok: false, value: null };
+        } catch (_) {
+          _subVaultPromise = null;
         }
-      } catch (_) {}
+      }
+      return { ok: false, value: null };
+    }
+
+    async function idbGetSub(key) {
+      const res = await runIdbOp("readonly", (store, _tx, resolve) => {
+        const req = store.get(key);
+        req.onsuccess = () => resolve({ ok: true, value: req.result || null });
+        req.onerror = () => resolve({ ok: false, retry: true, value: null });
+      });
+      if (res.ok && res.value) return res.value;
       try {
         const raw = localStorage.getItem(key);
         if (raw) return JSON.parse(raw);
@@ -3141,51 +3181,31 @@
     }
 
     async function idbSetSub(key, data) {
+      const res = await runIdbOp("readwrite", (store, tx, resolve) => {
+        store.put(data, key);
+        tx.oncomplete = () => resolve({ ok: true, value: true });
+        tx.onerror = () => resolve({ ok: false, retry: true, value: false });
+        tx.onabort = () => resolve({ ok: false, retry: true, value: false });
+      });
+      // Mirror smaller subtitles (<= 1,200 cues) to localStorage as a secondary safeguard on Android
       try {
-        const db = await openSubVault();
-        if (db) {
-          await new Promise((resolve) => {
-            try {
-              const tx = db.transaction(SUB_VAULT_STORE, "readwrite");
-              tx.objectStore(SUB_VAULT_STORE).put(data, key);
-              tx.oncomplete = () => resolve(true);
-              tx.onerror = () => resolve(false);
-            } catch (_) {
-              resolve(false);
-            }
-          });
-          return;
-        }
-      } catch (_) {}
-      try {
-        if (Array.isArray(data?.cues) && data.cues.length <= 1800) {
+        if (Array.isArray(data?.cues) && (data.cues.length <= 1200 || !res.ok)) {
           localStorage.setItem(key, JSON.stringify(data));
         }
       } catch (_) {}
+      return Boolean(res.ok);
     }
 
     async function idbDeleteSub(key) {
-      let ok = false;
-      try {
-        const db = await openSubVault();
-        if (db) {
-          ok = await new Promise((resolve) => {
-            try {
-              const tx = db.transaction(SUB_VAULT_STORE, "readwrite");
-              tx.objectStore(SUB_VAULT_STORE).delete(key);
-              tx.oncomplete = () => resolve(true);
-              tx.onerror = () => resolve(false);
-            } catch (_) {
-              resolve(false);
-            }
-          });
-        }
-      } catch (_) {}
+      const res = await runIdbOp("readwrite", (store, tx, resolve) => {
+        store.delete(key);
+        tx.oncomplete = () => resolve({ ok: true, value: true });
+        tx.onerror = () => resolve({ ok: false, retry: true, value: false });
+      });
       try {
         localStorage.removeItem(key);
-        ok = true;
       } catch (_) {}
-      return ok;
+      return Boolean(res.ok);
     }
 
     function showConfirmDeleteSubModal(videoTitle, onConfirm) {
@@ -3222,6 +3242,7 @@
 
     async function fetchSocialTranscript(social) {
       const cacheKey = normalizeSocialCacheKey(social.url);
+      state.activeSubCacheKey = cacheKey;
       try {
         const data = (await idbGetSub(cacheKey)) || (await idbGetSub("lingosync_social_v2_" + social.url));
         if (data) {
@@ -3334,6 +3355,9 @@
         const resp = await fetch(`/api/transcript?driveAi=${encodeURIComponent(driveId)}`);
         const data = await resp.json().catch(() => ({}));
         if (resp.ok && Array.isArray(data.cues) && data.cues.length && state.customLesson) {
+          const driveKey = "lingosync_drive_v1_" + driveId;
+          state.activeSubCacheKey = driveKey;
+          await idbSetSub(driveKey, { title: state.customLesson.title || "Google Drive Video", cues: data.cues, savedAt: Date.now() });
           state.customLesson.cues = data.cues;
           state.customLesson.range = `${data.cues.length} câu`;
           state.activeCueIndex = findCueIndexAt(state.currentTime);
@@ -3496,6 +3520,7 @@
         return;
       }
       const cacheKey = "lingosync_sub_v4_" + videoId;
+      state.activeSubCacheKey = cacheKey;
       if (!useAi) {
         try {
           const data = await idbGetSub(cacheKey);
@@ -4372,12 +4397,13 @@
             });
           }
           syncOverlayAndMeta();
-          // Save asynchronously to IndexedDB (unlimited size, zero main-thread lag even for 4,000+ cues)
-          if (vidSnapshot) {
+          // Save asynchronously to IndexedDB for ALL sources (YouTube, Drive, Social, Local MP3/MP4)
+          const targetCacheKey = vidSnapshot ? ("lingosync_sub_v4_" + vidSnapshot) : (state.activeSubCacheKey || null);
+          if (targetCacheKey) {
             clearTimeout(window._subCacheTimer);
             window._subCacheTimer = setTimeout(() => {
-              idbSetSub("lingosync_sub_v4_" + vidSnapshot, { title: lesson.title || "", cues, savedAt: Date.now() });
-            }, 2500);
+              idbSetSub(targetCacheKey, { title: lesson.title || "", cues, savedAt: Date.now() });
+            }, 500);
           }
         }
       } catch (_) {
@@ -4482,14 +4508,21 @@
         </button>
       `).join("");
 
-      // Mark videos that are already safely cached in IndexedDB on this device
-      openSubVault().then((db) => {
-        if (!db) return;
+      // Mark videos that are already safely cached in IndexedDB or localStorage on this device
+      runIdbOp("readonly", (store, _tx, resolve) => {
+        const req = store.getAllKeys();
+        req.onsuccess = () => resolve({ ok: true, value: req.result || [] });
+        req.onerror = () => resolve({ ok: false, retry: true, value: [] });
+      }).then((res) => {
         try {
-          const tx = db.transaction(SUB_VAULT_STORE, "readonly");
-          const req = tx.objectStore(SUB_VAULT_STORE).getAllKeys();
-          req.onsuccess = () => {
-            const keySet = new Set(req.result || []);
+          const keySet = new Set(res.value || []);
+          try {
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k && k.startsWith("lingosync_sub_v4_")) keySet.add(k);
+            }
+          } catch (_) {}
+          {
             container.querySelectorAll(".yt-card-btn").forEach((btn) => {
               const vid = btn.dataset.playYt;
               if (vid && keySet.has("lingosync_sub_v4_" + vid) && !btn.querySelector(".offline-badge")) {
@@ -4519,7 +4552,7 @@
                 }
               }
             });
-          };
+          }
         } catch (_) {}
       });
 
